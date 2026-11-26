@@ -1658,7 +1658,6 @@ function(a,b,c){if(!Vd(b))throw Error(n(200));return Wd(null,a,b,!1,c)};Q.unmoun
   .app-boot-text{ font-weight:700; font-size:15px; color:#3E5C6B; }
 </style>
 <div id="root"><div class="app-boot-loading"><div class="app-boot-spinner"></div><div class="app-boot-text">Loading your learning app…</div></div></div>
-<script src="./story-library-data.js"></script>
 <script>
 const {
   useState,
@@ -3134,95 +3133,6 @@ function saveSavedLongQuizzes(list) {
   } catch (e) {}
   queueCloudSync();
 }
-// STORY_LIBRARY_DATA now lives in story-library-data.js (loaded via <script src> above)
-
-
-// =========================================================
-// STORY LIBRARY — 200 pre-written stories baked directly into this file
-// (STORY_LIBRARY_DATA below). On first load, seedStoryLibrary() turns each
-// one into a normal custom Story Time lesson — exactly as if it had been
-// typed in by hand via "+ Add New Story" — so every story is a fully
-// editable/deletable card, distributed round-robin across the 5 English
-// shelves. This runs once (guarded by STORY_IMPORT_FLAG_KEY) before the
-// app renders, so the stories are just there — no button, no fetch.
-// =========================================================
-const STORY_IMPORT_FLAG_KEY = "gs2_story_import_v1_done";
-// NOTE: must match the real quarter id defined above — it's
-// "story-en-folktales" (shelf title "Fairy Tales & Folktales"), not
-// "story-en-fairytales". An earlier version of this code used the wrong
-// id, which silently orphaned every 5th imported story onto a shelf that
-// doesn't exist. fixStoryShelfIdTypo() below repairs any data already
-// seeded with the bad id.
-const STORY_IMPORT_SHELVES = ["story-en-folktales", "story-en-fables", "story-en-bedtime", "story-en-values", "story-en-adventure"];
-// Converts a { name, genders, lines:[{speaker,text}] } story object into the
-// plain "Speaker: text" script format StoryEditor/parseStorySegments expects.
-function storyLinesFromPdfStory(story) {
-  return (story.lines || []).map(l => l && l.speaker ? l.speaker + ": " + l.text : (l ? l.text : "")).filter(Boolean).join("\n");
-}
-// One-time repair for devices that already ran the buggy import: reassigns
-// any "pdfstoryNNN" custom lesson pointing at the nonexistent
-// "story-en-fairytales" id over to the real "story-en-folktales" shelf.
-function fixStoryShelfIdTypo() {
-  try {
-    const customLessons = loadCustomLessons();
-    let changed = false;
-    customLessons.forEach(c => {
-      if (c.id && c.id.indexOf("pdfstory") === 0 && c.quarterId === "story-en-fairytales") {
-        c.quarterId = "story-en-folktales";
-        changed = true;
-      }
-    });
-    if (changed) saveCustomLessons(customLessons);
-  } catch (e) {
-    console.warn("Story shelf id fix skipped:", e && e.message);
-  }
-}
-fixStoryShelfIdTypo();
-function seedStoryLibrary(force) {
-  // `force` bypasses the one-time flag so this can be re-run after a
-  // Firebase cloud pull. The per-id existingIds check below still makes
-  // this idempotent — it only adds stories that are actually missing —
-  // so re-running is always safe and never duplicates anything.
-  if (!force && localStorage.getItem(STORY_IMPORT_FLAG_KEY)) return false;
-  try {
-    const customLessons = loadCustomLessons();
-    const edits = loadEdits();
-    const existingIds = new Set(customLessons.map(c => c.id));
-    let restoredAny = false;
-    STORY_LIBRARY_DATA.forEach((story, i) => {
-      const id = "pdfstory" + String(i + 1).padStart(3, "0");
-      if (existingIds.has(id)) return; // already seeded — skip
-      restoredAny = true;
-      const shelfId = STORY_IMPORT_SHELVES[i % STORY_IMPORT_SHELVES.length];
-      customLessons.push({
-        id,
-        subjectId: "stories",
-        quarterId: shelfId,
-        chapterId: null,
-        title: story.name || "Untitled Story",
-        sub: "",
-        createdAt: Date.now()
-      });
-      edits[id] = {
-        notes: [{
-          id: newNoteId(),
-          type: "story",
-          text: storyLinesFromPdfStory(story),
-          name: "",
-          genders: story.genders && typeof story.genders === "object" ? story.genders : {}
-        }]
-      };
-    });
-    saveCustomLessons(customLessons);
-    saveEdits(edits);
-    localStorage.setItem(STORY_IMPORT_FLAG_KEY, "1");
-    return restoredAny;
-  } catch (e) {
-    console.warn("Story library seed skipped:", e && e.message);
-    return false;
-  }
-}
-seedStoryLibrary();
 function todayStr() {
   const d = new Date();
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
@@ -13892,15 +13802,6 @@ function App() {
 ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
 loadFromCloud().then(cloudSynced => {
   if (cloudSynced) {
-    // The cloud snapshot we just pulled may predate the story library (or
-    // come from a device that hadn't seeded it yet) and just overwrote our
-    // freshly-seeded local customLessons/edits. Re-run the seed (forced,
-    // bypassing the one-time flag) to restore any pdfstoryNNN entries the
-    // cloud pull wiped out — it's a no-op if nothing is actually missing.
-    // If it did restore something, push the repaired snapshot back up so
-    // other devices self-heal on their next load too.
-    const restored = seedStoryLibrary(true);
-    if (restored) pushToCloud();
     window.dispatchEvent(new Event("gs4-cloud-synced"));
   }
 }).finally(() => {
