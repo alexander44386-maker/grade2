@@ -1658,6 +1658,7 @@ function(a,b,c){if(!Vd(b))throw Error(n(200));return Wd(null,a,b,!1,c)};Q.unmoun
   .app-boot-text{ font-weight:700; font-size:15px; color:#3E5C6B; }
 </style>
 <div id="root"><div class="app-boot-loading"><div class="app-boot-spinner"></div><div class="app-boot-text">Loading your learning app…</div></div></div>
+<script src="./story-library-data.js"></script>
 <script>
 const {
   useState,
@@ -1717,6 +1718,162 @@ function isSyncedKey(k) {
   return !!k && (LS_PREFIXES.some(p => k.indexOf(p) === 0) || EXTRA_SYNCED_KEYS.includes(k));
 }
 
+/* ---------------------------------------------------------
+   BIG DATA STORE (IndexedDB)
+   The question bank + content edits (plus the story library inside the
+   edits) are large, and localStorage only allows ~5 MB per browser origin —
+   shared by every app under the same <username>.github.io. When
+   localStorage.setItem throws "quota exceeded" the old code swallowed the
+   error, so new additions never reached localStorage — and the Firebase push
+   (built FROM localStorage) re-uploaded the old copy while still saying
+   "Saved to Firebase!". These two keys now live in IndexedDB (no 5 MB cap)
+   behind a synchronous in-memory cache that is hydrated before first render.
+   NOTHING may call loadEdits/saveEdits/loadBank/saveBank before
+   bigHydrate() has finished (see the STARTUP block at the bottom).
+   --------------------------------------------------------- */
+const BIG_KEYS = ["gs2_content_edits_v1", "gs2_question_bank_v1"];
+const bigCache = {};
+let bigHydrated = false;
+let bigUnavailable = false; // true if IndexedDB can't be used (falls back to localStorage)
+let bigWriteFailed = false;
+let bigWriteChain = Promise.resolve();
+let _bigDbPromise = null;
+function bigDb() {
+  if (!_bigDbPromise) {
+    _bigDbPromise = new Promise((resolve, reject) => {
+      if (!window.indexedDB) {
+        reject(new Error("IndexedDB not available"));
+        return;
+      }
+      const req = indexedDB.open("gs2_bigdata", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("kv");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error("IndexedDB blocked"));
+    });
+  }
+  return _bigDbPromise;
+}
+function idbRun(mode, fn) {
+  return bigDb().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction("kv", mode);
+    const r = fn(tx.objectStore("kv"));
+    tx.oncomplete = () => resolve(r ? r.result : undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+  }));
+}
+async function bigHydrate() {
+  const t0 = performance.now();
+  // Values are stored in IndexedDB as JSON *strings*: reading/writing one big
+  // string is far faster than structured-cloning a deep object graph (slow on
+  // phones). Older copies stored as plain objects are still read correctly.
+  async function one(k) {
+    let raw = await idbRun("readonly", st => st.get(k));
+    if (raw === undefined) {
+      // One-time migration of whatever this device already had in localStorage
+      // (copied as-is, no parse/stringify round trip).
+      const ls = localStorage.getItem(k);
+      if (ls) {
+        await idbRun("readwrite", st => st.put(ls, k));
+        localStorage.removeItem(k); // only after the IndexedDB copy is safely written
+        raw = ls;
+      }
+    }
+    if (raw !== undefined) {
+      try {
+        bigCache[k] = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch (e) {
+        console.warn("Stored copy of " + k + " was unreadable, ignoring it", e);
+      }
+    }
+  }
+  try {
+    // Never let a stuck IndexedDB keep the app on the loading screen.
+    await Promise.race([Promise.all(BIG_KEYS.map(one)), new Promise((_, rej) => setTimeout(() => rej(new Error("IndexedDB timed out")), 8000))]);
+  } catch (e) {
+    console.warn("IndexedDB unavailable, using localStorage for big data:", e);
+    bigUnavailable = true;
+  }
+  bigHydrated = true;
+  console.log("[boot] big data ready in " + Math.round(performance.now() - t0) + " ms" + (bigUnavailable ? " (fallback mode)" : ""));
+}
+function bigGet(k) {
+  if (k in bigCache) return bigCache[k];
+  if (bigUnavailable || !bigHydrated) {
+    try {
+      const raw = localStorage.getItem(k);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {}
+  }
+  return undefined;
+}
+// IndexedDB writes are coalesced and deferred so a burst of saves (or the
+// mount-time re-saves) costs one write of the latest copy, off the critical path.
+let bigPending = {};
+let bigWriteTimer = null;
+function bigWriteNow() {
+  clearTimeout(bigWriteTimer);
+  bigWriteTimer = null;
+  const batch = bigPending;
+  bigPending = {};
+  Object.keys(batch).forEach(k => {
+    const v = batch[k];
+    bigWriteChain = bigWriteChain.then(() => idbRun("readwrite", st => st.put(JSON.stringify(v), k))).then(() => {
+      bigWriteFailed = false;
+    }).catch(e => {
+      bigWriteFailed = true;
+      console.warn("Could not store " + k + " on this device:", e);
+    });
+  });
+}
+function bigSet(k, v) {
+  if (!bigHydrated) {
+    // Writing before the stored copy has been loaded would overwrite the real
+    // data with a stale/seed copy. Refuse loudly rather than clobber it.
+    console.error("bigSet(" + k + ") called before bigHydrate() finished — ignored");
+    bigWriteFailed = true;
+    return;
+  }
+  // During startup, React's mount effects re-save the exact object we just
+  // loaded. Nothing changed, so don't rewrite several MB for it.
+  if (!bootHydrationDone && bigCache[k] === v) return;
+  bigCache[k] = v;
+  if (bigUnavailable) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+      bigWriteFailed = false;
+    } catch (e) {
+      bigWriteFailed = true;
+    }
+    return;
+  }
+  bigPending[k] = v;
+  if (!bigWriteTimer) bigWriteTimer = setTimeout(bigWriteNow, 500);
+}
+// Writes anything still waiting, then resolves true when every big-data write
+// so far actually landed on this device.
+function bigFlush() {
+  bigWriteNow();
+  return bigWriteChain.then(() => !bigWriteFailed);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") bigWriteNow();
+});
+window.addEventListener("pagehide", bigWriteNow);
+// Order-insensitive deep compare (Firebase hands keys back sorted).
+function deepEqualJSON(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqualJSON(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 // Bundles every synced localStorage key (gs2_ and ta-) into one JSON blob for Firebase.
 function buildLocalSnapshot() {
   const out = {};
@@ -1728,6 +1885,10 @@ function buildLocalSnapshot() {
       } catch (e) {}
     }
   }
+  BIG_KEYS.forEach(k => {
+    const v = bigGet(k);
+    if (v !== undefined) out[k] = v;
+  });
   return out;
 }
 let cloudSyncTimer = null;
@@ -1872,12 +2033,23 @@ async function loadFromCloud() {
       // clobber that edit. Skip this sync entirely; the local edit already
       // queued its own push to the cloud, so things reconcile shortly after.
       if (lastLocalEditAt >= fetchStartedAt) return false;
+      // Only touch (and re-render for) what actually differs from this device,
+      // so a normal startup where nothing changed stays cheap.
+      let changed = false;
       Object.keys(remote).forEach(k => {
         try {
-          localStorage.setItem(k, JSON.stringify(remote[k]));
+          let local;
+          if (BIG_KEYS.includes(k)) local = bigGet(k);else {
+            const raw = localStorage.getItem(k);
+            local = raw ? JSON.parse(raw) : undefined;
+          }
+          if (local !== undefined && deepEqualJSON(local, remote[k])) return;
+          changed = true;
+          if (BIG_KEYS.includes(k)) bigSet(k, remote[k]);else localStorage.setItem(k, JSON.stringify(remote[k]));
         } catch (e) {}
       });
-      return true;
+      await bigFlush();
+      return changed;
     }
     return false;
   } catch (e) {
@@ -1897,7 +2069,9 @@ let CONTENT_DATA;
 {
   const xhr = new XMLHttpRequest();
   xhr.open("GET", "./g2content.json", false);
+  const _xhrT0 = performance.now();
   xhr.send(null);
+  console.log("[boot] content json loaded in " + Math.round(performance.now() - _xhrT0) + " ms");
   if (xhr.status !== 200 && xhr.status !== 0) {
     throw new Error("Failed to load g2content.json (status " + xhr.status + "). Make sure g2content.json is uploaded next to this HTML file.");
   }
@@ -2996,8 +3170,8 @@ function saveProgress(p) {
 }
 function loadEdits() {
   try {
-    const raw = localStorage.getItem(EDITS_KEY);
-    if (raw) return JSON.parse(raw);
+    const v = bigGet(EDITS_KEY);
+    if (v !== undefined) return v;
   } catch (e) {}
   // Nothing saved locally yet (fresh browser, or a Firebase load that hasn't
   // landed) — fall back to the bundled seed backup so the app isn't empty.
@@ -3007,21 +3181,21 @@ function loadEdits() {
 }
 function saveEdits(e) {
   try {
-    localStorage.setItem(EDITS_KEY, JSON.stringify(e));
-  } catch (e) {}
+    bigSet(EDITS_KEY, e);
+  } catch (err) {}
   queueCloudSync();
 }
 function loadBank() {
   try {
-    const raw = localStorage.getItem(BANK_KEY);
-    if (raw) return JSON.parse(raw);
+    const v = bigGet(BANK_KEY);
+    if (v !== undefined) return v;
   } catch (e) {}
   return (CONTENT_DATA.seed && CONTENT_DATA.seed.bank) || {};
 }
 function saveBank(b) {
   try {
-    localStorage.setItem(BANK_KEY, JSON.stringify(b));
-  } catch (e) {}
+    bigSet(BANK_KEY, b);
+  } catch (err) {}
   queueCloudSync();
 }
 function loadMoves() {
@@ -3133,6 +3307,99 @@ function saveSavedLongQuizzes(list) {
   } catch (e) {}
   queueCloudSync();
 }
+// STORY_LIBRARY_DATA now lives in story-library-data.js (loaded via <script src> above)
+
+
+// =========================================================
+// STORY LIBRARY — 200 pre-written stories baked directly into this file
+// (STORY_LIBRARY_DATA below). On first load, seedStoryLibrary() turns each
+// one into a normal custom Story Time lesson — exactly as if it had been
+// typed in by hand via "+ Add New Story" — so every story is a fully
+// editable/deletable card, distributed round-robin across the 5 English
+// shelves. This runs once (guarded by STORY_IMPORT_FLAG_KEY) before the
+// app renders, so the stories are just there — no button, no fetch.
+// =========================================================
+const STORY_IMPORT_FLAG_KEY = "gs2_story_import_v1_done";
+// NOTE: must match the real quarter id defined above — it's
+// "story-en-folktales" (shelf title "Fairy Tales & Folktales"), not
+// "story-en-fairytales". An earlier version of this code used the wrong
+// id, which silently orphaned every 5th imported story onto a shelf that
+// doesn't exist. fixStoryShelfIdTypo() below repairs any data already
+// seeded with the bad id.
+const STORY_IMPORT_SHELVES = ["story-en-folktales", "story-en-fables", "story-en-bedtime", "story-en-values", "story-en-adventure"];
+// Converts a { name, genders, lines:[{speaker,text}] } story object into the
+// plain "Speaker: text" script format StoryEditor/parseStorySegments expects.
+function storyLinesFromPdfStory(story) {
+  return (story.lines || []).map(l => l && l.speaker ? l.speaker + ": " + l.text : (l ? l.text : "")).filter(Boolean).join("\n");
+}
+// One-time repair for devices that already ran the buggy import: reassigns
+// any "pdfstoryNNN" custom lesson pointing at the nonexistent
+// "story-en-fairytales" id over to the real "story-en-folktales" shelf.
+function fixStoryShelfIdTypo() {
+  try {
+    const customLessons = loadCustomLessons();
+    let changed = false;
+    customLessons.forEach(c => {
+      if (c.id && c.id.indexOf("pdfstory") === 0 && c.quarterId === "story-en-fairytales") {
+        c.quarterId = "story-en-folktales";
+        changed = true;
+      }
+    });
+    if (changed) saveCustomLessons(customLessons);
+  } catch (e) {
+    console.warn("Story shelf id fix skipped:", e && e.message);
+  }
+}
+fixStoryShelfIdTypo();
+function seedStoryLibrary(force) {
+  // `force` bypasses the one-time flag so this can be re-run after a
+  // Firebase cloud pull. The per-id existingIds check below still makes
+  // this idempotent — it only adds stories that are actually missing —
+  // so re-running is always safe and never duplicates anything.
+  if (!force && localStorage.getItem(STORY_IMPORT_FLAG_KEY)) return false;
+  try {
+    const customLessons = loadCustomLessons();
+    const edits = { ...loadEdits() };
+    const existingIds = new Set(customLessons.map(c => c.id));
+    let restoredAny = false;
+    STORY_LIBRARY_DATA.forEach((story, i) => {
+      const id = "pdfstory" + String(i + 1).padStart(3, "0");
+      if (existingIds.has(id)) return; // already seeded — skip
+      restoredAny = true;
+      const shelfId = STORY_IMPORT_SHELVES[i % STORY_IMPORT_SHELVES.length];
+      customLessons.push({
+        id,
+        subjectId: "stories",
+        quarterId: shelfId,
+        chapterId: null,
+        title: story.name || "Untitled Story",
+        sub: "",
+        createdAt: Date.now()
+      });
+      edits[id] = {
+        notes: [{
+          id: newNoteId(),
+          type: "story",
+          text: storyLinesFromPdfStory(story),
+          name: "",
+          genders: story.genders && typeof story.genders === "object" ? story.genders : {}
+        }]
+      };
+    });
+    if (restoredAny) {
+      saveCustomLessons(customLessons);
+      saveEdits(edits);
+    }
+    localStorage.setItem(STORY_IMPORT_FLAG_KEY, "1");
+    return restoredAny;
+  } catch (e) {
+    console.warn("Story library seed skipped:", e && e.message);
+    return false;
+  }
+}
+// NOTE: the initial seedStoryLibrary() call now happens in the STARTUP block at
+// the bottom, AFTER bigHydrate() — it reads/writes the edits, which live in
+// IndexedDB and aren't loaded yet at this point in the script.
 function todayStr() {
   const d = new Date();
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
@@ -12639,7 +12906,8 @@ function App() {
     // Skip the debounce and push the full snapshot to Firebase right away.
     clearTimeout(cloudSyncTimer);
     const cloudOk = await pushToCloud();
-    setSaveFlash(cloudOk ? "✅ Saved to Firebase!" : "⚠️ Saved on this device only (offline)");
+    const localOk = await bigFlush();
+    setSaveFlash(cloudOk ? localOk ? "✅ Saved to Firebase!" : "⚠️ Sent to Firebase, but this device couldn't store it locally" : "⚠️ Saved on this device only (offline)");
     setTimeout(() => setSaveFlash(false), 1800);
   }
   async function exportAllData() {
@@ -13799,9 +14067,42 @@ function App() {
    then hydrate from Firebase in the background so other-device
    progress still shows up, without blocking first paint.
    ========================================================= */
-ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
-loadFromCloud().then(cloudSynced => {
+// The big built-in backup (question bank + edits, several MB) lives in its own
+// file so every normal startup only downloads the small content file. It is
+// fetched ONLY on a device that has no saved bank/edits yet (fresh browser).
+async function loadSeedIfNeeded() {
+  if (CONTENT_DATA.seed) return; // older all-in-one content file already has it
+  if (!BIG_KEYS.some(k => bigGet(k) === undefined)) return; // this device has its data
+  const t0 = performance.now();
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    const res = await fetch("./g2seed.json", {
+      signal: ctl.signal
+    });
+    clearTimeout(timer);
+    if (res.ok) CONTENT_DATA.seed = await res.json();
+    console.log("[boot] seed backup loaded in " + Math.round(performance.now() - t0) + " ms");
+  } catch (e) {
+    console.warn("Seed backup not loaded (continuing without it):", e && e.message);
+  }
+}
+
+bigHydrate().catch(e => console.warn("bigHydrate failed", e)).then(loadSeedIfNeeded).then(() => {
+  seedStoryLibrary(); // moved here from script load: needs the hydrated edits
+  ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
+  return loadFromCloud();
+}).then(cloudSynced => {
   if (cloudSynced) {
+    // The cloud snapshot we just pulled may predate the story library (or
+    // come from a device that hadn't seeded it yet) and just overwrote our
+    // freshly-seeded local customLessons/edits. Re-run the seed (forced,
+    // bypassing the one-time flag) to restore any pdfstoryNNN entries the
+    // cloud pull wiped out — it's a no-op if nothing is actually missing.
+    // If it did restore something, push the repaired snapshot back up so
+    // other devices self-heal on their next load too.
+    const restored = seedStoryLibrary(true);
+    if (restored) pushToCloud();
     window.dispatchEvent(new Event("gs4-cloud-synced"));
   }
 }).finally(() => {
